@@ -9,12 +9,14 @@
 #include "LoggingContactListener.h"
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhase.h>
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Body/BodyLockMulti.h>
 #include <Jolt/Physics/Constraints/PointConstraint.h>
 #include <Jolt/Physics/StateRecorderImpl.h>
@@ -249,6 +251,20 @@ TEST_SUITE("PhysicsTests")
 		b2 = bi.CreateBodyWithID(BodyID(0, 2), bc);
 		CHECK(b2 == nullptr);
 
+		// Destroy the first body
+		bi.DestroyBody(b1->GetID());
+
+		// Create a body with a custom ID and a high sequence number
+		b1 = bi.CreateBodyWithID(BodyID(0, 10), bc);
+		CHECK(b1->GetID() == BodyID(0, 10));
+
+		// Destroy it again
+		bi.DestroyBody(b1->GetID());
+
+		// Create another body in the normal way and check that we reuse the body index but that its sequence number got updated
+		b1 = bi.CreateBody(bc);
+		CHECK(b1->GetID() == BodyID(0, 11));
+
 		// Create body with different ID (leave 1 open slot)
 		b2 = bi.CreateBodyWithoutID(bc); // Using syntax that allows separation of allocation and assigning an ID
 		CHECK(b2 != nullptr);
@@ -414,6 +430,45 @@ TEST_SUITE("PhysicsTests")
 		CHECK_APPROX_EQUAL(b3.GetMotionProperties()->GetInverseInertiaDiagonal(), cOverriddenInertiaDiagonal.Reciprocal());
 	}
 
+	// Test that small but valid inertia is not replaced by the fallback inertia (see: #2220)
+	TEST_CASE("TestPhysicsSmallInertia")
+	{
+		PhysicsTestContext c;
+		BodyInterface &bi = c.GetBodyInterface();
+
+		// A cylinder of 9 mm high with a radius of 5 mm and a mass of 4 g
+		const float cHalfHeight = 0.0045f;
+		const float cRadius = 0.005f;
+		const float cMass = 0.004f;
+		const float cInertiaXZ = cMass * (3.0f * Square(cRadius) + Square(2.0f * cHalfHeight)) / 12.0f;
+		const float cInertiaY = 0.5f * cMass * Square(cRadius);
+		const Vec3 cExpectedInertiaDiagonal(cInertiaXZ, cInertiaY, cInertiaXZ);
+
+		// Calculate inertia of the cylinder
+		BodyCreationSettings body_settings(new CylinderShapeSettings(cHalfHeight, cRadius, 0.2f * cRadius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
+		body_settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+		body_settings.mMassPropertiesOverride.mMass = cMass;
+		Body &b1 = *bi.CreateBody(body_settings);
+		CHECK_APPROX_EQUAL(b1.GetMotionProperties()->GetInverseMass(), 1.0f / cMass);
+		CHECK_APPROX_EQUAL(b1.GetMotionProperties()->GetLocalSpaceInverseInertia() * Mat44::sScale(cExpectedInertiaDiagonal), Mat44::sIdentity(), 1.0e-5f);
+
+		// Provide the inertia directly (values similar to a finger link of a robot hand)
+		const float cOverriddenMass = 0.01f;
+		const Vec3 cOverriddenInertiaDiagonal(3.0e-7f, 2.0e-7f, 1.0e-7f);
+		body_settings.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+		body_settings.mMassPropertiesOverride.mMass = cOverriddenMass;
+		body_settings.mMassPropertiesOverride.mInertia = Mat44::sScale(cOverriddenInertiaDiagonal);
+		Body &b2 = *bi.CreateBody(body_settings);
+		CHECK_APPROX_EQUAL(b2.GetMotionProperties()->GetInverseMass(), 1.0f / cOverriddenMass);
+		CHECK_APPROX_EQUAL(b2.GetMotionProperties()->GetLocalSpaceInverseInertia() * Mat44::sScale(cOverriddenInertiaDiagonal), Mat44::sIdentity(), 1.0e-5f);
+
+		// Degenerate inertia should still fall back to the inertia of a sphere with radius 1
+		body_settings.mMassPropertiesOverride.mInertia = Mat44::sScale(1.0e-12f * cOverriddenMass);
+		Body &b3 = *bi.CreateBody(body_settings);
+		CHECK_APPROX_EQUAL(b3.GetMotionProperties()->GetInverseInertiaDiagonal(), Vec3::sReplicate(2.5f / cOverriddenMass));
+		CHECK_APPROX_EQUAL(b3.GetMotionProperties()->GetInertiaRotation(), Quat::sIdentity());
+	}
+
 	// Test a box free falling under gravity
 	static void TestPhysicsFreeFall(PhysicsTestContext &ioContext)
 	{
@@ -528,6 +583,7 @@ TEST_SUITE("PhysicsTests")
 	}
 
 	// Let a sphere bounce on the floor with restitution = 1
+	template <bool GravityThroughAddForce>
 	static void TestPhysicsCollisionElastic(PhysicsTestContext &ioContext)
 	{
 		const float cSimulationTime = 1.0f;
@@ -536,19 +592,34 @@ TEST_SUITE("PhysicsTests")
 		const RVec3 cFloorHitPos(0.0f, 1.0f - cFloorHitEpsilon, 0.0f); // Sphere with radius 1 will hit floor when 1 above the floor
 		const RVec3 cInitialPos = cFloorHitPos - cDistanceTraveled;
 
+		// Cancel normal gravity and apply it through AddForce if requested
+		if constexpr (GravityThroughAddForce)
+			ioContext.ZeroGravity();
+
 		// Create sphere
 		ioContext.CreateFloor();
 		Body &body = ioContext.CreateSphere(cInitialPos, 1.0f, EMotionType::Dynamic, EMotionQuality::Discrete, Layers::MOVING);
 		body.SetRestitution(1.0f);
 
+		// Callback to apply gravity
+		auto apply_custom_gravity = [&body]() {
+				if constexpr (GravityThroughAddForce)
+				{
+					CHECK(body.GetAccumulatedForce() == Vec3::sZero()); // Should have been reset after the step
+					body.AddForce(cGravity / body.GetMotionProperties()->GetInverseMass());
+				}
+				JPH_UNUSED(body);
+			};
+
 		// Simulate until at floor
-		ioContext.Simulate(cSimulationTime);
+		ioContext.Simulate(cSimulationTime, apply_custom_gravity);
 		CHECK_APPROX_EQUAL(cFloorHitPos, body.GetPosition());
 
 		// Assert collision not yet processed
 		CHECK_APPROX_EQUAL(cSimulationTime * cGravity, body.GetLinearVelocity(), 1.0e-4f);
 
 		// Simulate one more step to process the collision
+		apply_custom_gravity();
 		ioContext.SimulateSingleStep();
 
 		// Assert that collision is processed and velocity is reversed (which is required for a fully elastic collision).
@@ -565,13 +636,14 @@ TEST_SUITE("PhysicsTests")
 
 		// Simulate same time minus one step, with a fully elastic body we should reach the initial position again
 		RVec3 expected_pos = ioContext.PredictPosition(pos_after_bounce_full_step, reflected_velocity_after_full_step, cGravity, cSimulationTime - ioContext.GetDeltaTime());
-		ioContext.Simulate(cSimulationTime - ioContext.GetDeltaTime());
+		ioContext.Simulate(cSimulationTime - ioContext.GetDeltaTime(), apply_custom_gravity);
 		CHECK_APPROX_EQUAL(expected_pos, body.GetPosition(), 1.0e-5f);
 		CHECK_APPROX_EQUAL(expected_pos, cInitialPos, 1.0e-5f);
 
 		// If we do one more step, we should be going down again
 		RVec3 pre_step_pos = body.GetPosition();
 		CHECK(body.GetLinearVelocity().GetY() > 0.0f);
+		apply_custom_gravity();
 		ioContext.SimulateSingleStep();
 		CHECK(body.GetLinearVelocity().GetY() < 1.0e-6f);
 		CHECK(body.GetPosition().GetY() < pre_step_pos.GetY() + 1.0e-6f);
@@ -580,13 +652,22 @@ TEST_SUITE("PhysicsTests")
 	TEST_CASE("TestPhysicsCollisionElastic")
 	{
 		PhysicsTestContext c1(1.0f / 60.0f, 1);
-		TestPhysicsCollisionElastic(c1);
+		TestPhysicsCollisionElastic<false>(c1);
 
 		PhysicsTestContext c2(2.0f / 60.0f, 2);
-		TestPhysicsCollisionElastic(c2);
+		TestPhysicsCollisionElastic<false>(c2);
 
 		PhysicsTestContext c4(4.0f / 60.0f, 4);
-		TestPhysicsCollisionElastic(c4);
+		TestPhysicsCollisionElastic<false>(c4);
+
+		PhysicsTestContext c5(1.0f / 60.0f, 1);
+		TestPhysicsCollisionElastic<true>(c5);
+
+		PhysicsTestContext c6(2.0f / 60.0f, 2);
+		TestPhysicsCollisionElastic<true>(c6);
+
+		PhysicsTestContext c7(4.0f / 60.0f, 4);
+		TestPhysicsCollisionElastic<true>(c7);
 	}
 
 	// Let a sphere with restitution 0.9 bounce on the floor
@@ -749,6 +830,60 @@ TEST_SUITE("PhysicsTests")
 			CHECK_APPROX_EQUAL(sphere1.GetLinearVelocity(), expected1);
 			CHECK_APPROX_EQUAL(sphere2.GetLinearVelocity(), expected2);
 		}
+	}
+
+
+	// Test a box moving kinematically
+	static void TestPhysicsMoveKinematic(PhysicsTestContext &ioContext)
+	{
+		const int cNumSteps = 60;
+
+		// Create box
+		Body &body = ioContext.CreateBox(RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, EMotionQuality::Discrete, Layers::MOVING, Vec3(1, 1, 1));
+
+		UnitTestRandom random;
+		for (int i = 0; i < 10; ++i)
+		{
+			// Remember old position
+			Quat old_rotation = body.GetRotation();
+			RVec3 old_position = body.GetPosition();
+
+			// Move to new spot
+			RVec3 position = RVec3(Vec3::sRandom(random) * 5.0f);
+			Quat rotation = Quat::sRandom(random);
+			ioContext.GetBodyInterface().MoveKinematic(body.GetID(), position, rotation, ioContext.GetDeltaTime() * cNumSteps);
+
+			// Simulate cNumSteps
+			for (int j = 0; j < cNumSteps; ++j)
+			{
+				ioContext.SimulateSingleStep();
+
+				// Check intermediate position
+				float fraction = float(j + 1) / float(cNumSteps);
+				RVec3 expected_pos = old_position + (position - old_position) * fraction;
+				CHECK_APPROX_EQUAL(body.GetPosition(), expected_pos, 1.0e-4f);
+
+				// Check intermediate rotation
+				Quat expected_rot = old_rotation.SLERP(rotation, fraction);
+				CHECK_APPROX_EQUAL(body.GetRotation(), expected_rot, 1.0e-5f);
+			}
+
+			// Check arrived
+			CHECK_APPROX_EQUAL(body.GetPosition(), position, 1.0e-4f);
+			CHECK_APPROX_EQUAL(body.GetRotation(), rotation, 1.0e-5f);
+		}
+	}
+
+	TEST_CASE("TestPhysicsMoveKinematic")
+	{
+		PhysicsTestContext c1(1.0f / 60.0f, 1);
+		TestPhysicsMoveKinematic(c1);
+
+		PhysicsTestContext c2(2.0f / 60.0f, 2);
+		TestPhysicsMoveKinematic(c2);
+
+		PhysicsTestContext c4(4.0f / 60.0f, 4);
+		TestPhysicsMoveKinematic(c4);
 	}
 
 	// Let box intersect with floor by cPenetrationSlop. It should not move, this is the maximum penetration allowed.
@@ -1632,7 +1767,7 @@ TEST_SUITE("PhysicsTests")
 	{
 		const float friction_floor = 0.9f;
 		const float friction_box = 0.8f;
-		const float combined_friction = sqrt(friction_floor * friction_box);
+		const float combined_friction = Sqrt(friction_floor * friction_box);
 
 		for (float angle = 0; angle < 360.0f; angle += 30.0f)
 		{
@@ -1674,6 +1809,110 @@ TEST_SUITE("PhysicsTests")
 		}
 	}
 
+	TEST_CASE("TestAngularFriction")
+	{
+		const float friction_floor = 0.2f;
+		const float friction_box = 0.3f;
+		const float combined_friction = Sqrt(friction_floor * friction_box);
+
+		// Create a context with space for 8 constraints
+		PhysicsTestContext c(1.0f / 60.0f, 1, 0, 1024, 4096, 8);
+
+		// Create floor
+		Body &floor = c.CreateFloor();
+		floor.SetFriction(friction_floor);
+
+		// Create box with an angular velocity that will make it rotate on the floor (making sure it intersects a little bit initially)
+		RVec3 cInitialPosition(10, 0.999_r, 10);
+		BodyCreationSettings box_settings(new BoxShape(Vec3::sOne()), cInitialPosition, Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
+		box_settings.mFriction = friction_box;
+		box_settings.mAngularDamping = 0;
+		box_settings.mAngularVelocity = Vec3(0, 10, 0);
+		Body &box = *c.GetBodyInterface().CreateBody(box_settings);
+		c.GetBodyInterface().AddBody(box.GetID(), EActivation::Activate);
+
+		// Force that the box exerts on the floor
+		float contact_force = c.GetSystem()->GetGravity().Length() / box.GetMotionProperties()->GetInverseMass();
+
+		// Assuming we apply friction at each contact point (the corners of the box). The angular friction torque will be this:
+		float cDistanceToContactPoint = Sqrt(2.0f);
+		float friction_torque = combined_friction * cDistanceToContactPoint * contact_force;
+
+		// And then we can calculate the acceleration
+		Vec3 friction_angular_acceleration = Vec3(0, box.GetInverseInertia()(2, 2) * friction_torque, 0);
+
+		// Simulate
+		Vec3 angular_velocity = box_settings.mAngularVelocity;
+		Quat rotation = box_settings.mRotation;
+		for (int i = 0; i < 60; ++i)
+		{
+			c.SimulateSingleStep();
+
+			// Integrate our own simulation
+			angular_velocity -= friction_angular_acceleration * c.GetDeltaTime();
+			float angular_velocity_len = angular_velocity.Length();
+			rotation = (Quat::sRotation(angular_velocity / angular_velocity_len, angular_velocity_len * c.GetDeltaTime()) * rotation).Normalized();
+		}
+
+		CHECK(angular_velocity.GetY() >= 0.0f); // Check that we are slowing down but haven't reversed direction yet
+		CHECK(angular_velocity.GetY() < 5.0f); // Check that we lost significant speed
+
+		// Note that the result is not very accurate so we need quite a high tolerance
+		CHECK_APPROX_EQUAL(box.GetCenterOfMassPosition(), cInitialPosition, 1.0e-4f);
+		CHECK_APPROX_EQUAL(box.GetRotation(), rotation, 2.0e-3f);
+		CHECK_APPROX_EQUAL(box.GetLinearVelocity(), Vec3::sZero(), 4.0e-4f);
+		CHECK_APPROX_EQUAL(box.GetAngularVelocity(), angular_velocity, 5.0e-3f);
+	}
+
+	// This test checks friction vs speculative contact points. A ball bouncing on the floor will have speculative contact points.
+	// These speculative contact points should not be applied to a point outside the shape.
+	TEST_CASE("TestFrictionVsSpeculativeContactPoint")
+	{
+		PhysicsTestContext c;
+		BodyInterface &bi = c.GetBodyInterface();
+
+		// Create floor
+		Body &floor = c.CreateFloor();
+		floor.SetRestitution(0.8f);
+		floor.SetFriction(0.5f);
+
+		// Create a sphere rolling over the floor
+		const float radius = 0.1f;
+		const float v0 = 2.0f;
+		BodyCreationSettings bcs(new SphereShape(radius), RVec3(0, radius, 1), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
+		bcs.mRestitution = 0.8f;
+		bcs.mFriction = 0.5f;
+		bcs.mLinearVelocity = Vec3(v0, 0, 0);
+		bcs.mLinearDamping = 0.0f;
+		bcs.mAngularDamping = 0.0f;
+		BodyID id1 = bi.CreateAndAddBody(bcs, EActivation::Activate);
+
+		// Create a sphere initially bouncing on the floor and eventually rolling over the floor
+		bcs.mPosition = RVec3(0, 1.35f, -1.0f);
+		BodyID id2 = bi.CreateAndAddBody(bcs, EActivation::Activate);
+
+		c.Simulate(5.0f);
+
+		// Assuming the sphere will eventually roll without slipping so that w1 = v1 / r
+		// and that the impulse at the friction point will lead to this through I * w1 = m * r * (v0 - v1)
+		// with I = 2 / 5 * m * r^2 (inertia of a solid sphere) this leads to
+		// 2 / 5 * m * r^2 * w1 = m * r * (v0 - v1)
+		// 2 / 5 * r * w1 = v0 - v1
+		// 2 / 5 * v1 = v0 - v1
+		// v1 = 5 / 7 * v0
+		float expected_v1 = (5.0f / 7.0f) * v0;
+		float expected_w1 = expected_v1 / radius;
+
+		// Test that both spheres have reached this velocity after some time
+		Vec3 v1, w1, v2, w2;
+		bi.GetLinearAndAngularVelocity(id1, v1, w1);
+		bi.GetLinearAndAngularVelocity(id2, v2, w2);
+		CHECK_APPROX_EQUAL(v1, Vec3(expected_v1, 0, 0), 2.0e-4f * expected_v1); // 0.02% error
+		CHECK_APPROX_EQUAL(w1, Vec3(0, 0, -expected_w1), 2.0e-4f * expected_w1);
+		CHECK_APPROX_EQUAL(v2, Vec3(expected_v1, 0, 0), 2.0e-4f * expected_v1);
+		CHECK_APPROX_EQUAL(w2, Vec3(0, 0, -expected_w1), 2.0e-4f * expected_w1);
+	}
+
 	TEST_CASE("TestAllowedDOFs")
 	{
 		for (uint allowed_dofs = 1; allowed_dofs <= 0b111111; ++allowed_dofs)
@@ -1684,7 +1923,7 @@ TEST_SUITE("PhysicsTests")
 
 			// Create box
 			RVec3 initial_position(1, 2, 3);
-			Quat initial_rotation = Quat::sRotation(Vec3::sReplicate(sqrt(1.0f / 3.0f)), DegreesToRadians(20.0f));
+			Quat initial_rotation = Quat::sRotation(Vec3::sReplicate(Sqrt(1.0f / 3.0f)), DegreesToRadians(20.0f));
 			ShapeRefC box_shape = new BoxShape(Vec3(0.3f, 0.5f, 0.7f));
 			BodyCreationSettings box_settings(box_shape, initial_position, initial_rotation, EMotionType::Dynamic, Layers::MOVING);
 			box_settings.mLinearDamping = 0;
@@ -1769,6 +2008,31 @@ TEST_SUITE("PhysicsTests")
 		CHECK_APPROX_EQUAL(body->GetAngularVelocity(), expected_angular_velocity);
 		CHECK(body->GetLinearVelocity() == Vec3::sZero());
 		CHECK(body->GetPosition() == initial_position);
+	}
+
+	TEST_CASE("TestAllowedDOFsVsSmallRotation")
+	{
+		PhysicsTestContext c;
+		Body &floor = c.CreateFloor();
+		floor.SetFriction(1.0f);
+
+		const float cPenetrationSlop = c.GetSystem()->GetPhysicsSettings().mPenetrationSlop;
+		const RVec3 cInitialPos(0, 0.5_r - cPenetrationSlop, 0);
+
+		// Introduce a slight rotation around the X axis (which has been frozen by EAllowedDOFs).
+		// This creates a very tiny (denormalized float) effective mass for the angular friction component.
+		// Inverting this effective mass will make it INF and cause a FP exception if not handled properly.
+		BodyCreationSettings bcs(new BoxShape(Vec3::sReplicate(0.5f)), cInitialPos, Quat(1.0e-20f, 0, 0, 1.0f), EMotionType::Dynamic, Layers::MOVING);
+		bcs.mAllowedDOFs = EAllowedDOFs::Plane2D;
+		bcs.mLinearVelocity = Vec3(0, -1, 0);
+		bcs.mFriction = 1.0f;
+		BodyID id = c.GetBodyInterface().CreateAndAddBody(bcs, EActivation::Activate);
+
+		c.SimulateSingleStep();
+
+		// Check not moved
+		CHECK_APPROX_EQUAL(c.GetBodyInterface().GetPosition(id), cInitialPos, 1.0e-5f);
+		CHECK_APPROX_EQUAL(c.GetBodyInterface().GetLinearVelocity(id), Vec3::sZero(), 1.0e-3f);
 	}
 
 	TEST_CASE("TestSelectiveStateSaveAndRestore")
@@ -2180,5 +2444,174 @@ TEST_SUITE("PhysicsTests")
 			// Optimize the broad phase to recycle quad tree nodes
 			c.GetSystem()->OptimizeBroadPhase();
 		}
+	}
+
+	// Tests that colliding dynamic bodies are put in the same simulation island and that kinematic and static bodies are not
+	TEST_CASE("TestContactsVsSimulationIslands")
+	{
+		EMotionType motion_types[] = { EMotionType::Static, EMotionType::Kinematic, EMotionType::Dynamic };
+		for (EMotionType m1 : motion_types)
+			for (EMotionType m2 : motion_types)
+				for (EMotionType m3 : motion_types)
+				{
+					// Create 3 boxes with different motion types that are all touching each other
+					PhysicsTestContext c;
+					Body &b1 = c.CreateBox(RVec3(0, 0, 0), Quat::sIdentity(), m1, EMotionQuality::Discrete, Layers::MOVING, Vec3::sOne(), EActivation::Activate);
+					Body &b2 = c.CreateBox(RVec3(1.99f, 0, 0), Quat::sIdentity(), m2, EMotionQuality::Discrete, Layers::MOVING, Vec3::sOne(), EActivation::Activate);
+					Body &b3 = c.CreateBox(RVec3(3.98f, 0, 0), Quat::sIdentity(), m3, EMotionQuality::Discrete, Layers::MOVING, Vec3::sOne(), EActivation::Activate);
+
+					// Simulate a step to make sure we properly create simulation islands with different motion types in them
+					c.SimulateSingleStep();
+
+					auto get_island_index = [](const Body &inBody)
+					{
+						return inBody.IsStatic()? MotionProperties::cInactiveIndex : inBody.GetMotionProperties()->GetIslandIndexInternal();
+					};
+
+					uint32 island_index1 = get_island_index(b1);
+					uint32 island_index2 = get_island_index(b2);
+					uint32 island_index3 = get_island_index(b3);
+
+					if (m1 == EMotionType::Dynamic && m2 == EMotionType::Dynamic)
+					{
+						// Two dynamic bodies should always be in the same island
+						CHECK(island_index1 != MotionProperties::cInactiveIndex);
+						CHECK(island_index1 == island_index2);
+					}
+					else if (m1 == EMotionType::Dynamic || m1 == EMotionType::Kinematic)
+					{
+						// A kinematic body or a dynamic body that is touching a kinematic/static body should be in an island of its own
+						CHECK(island_index1 != MotionProperties::cInactiveIndex);
+						CHECK(island_index1 != island_index2);
+						CHECK(island_index1 != island_index3);
+					}
+					else
+					{
+						// Static bodies should not be in an island
+						CHECK(island_index1 == MotionProperties::cInactiveIndex);
+					}
+
+					if (m3 == EMotionType::Dynamic && m2 == EMotionType::Dynamic)
+					{
+						// Two dynamic bodies should always be in the same island
+						CHECK(island_index3 != MotionProperties::cInactiveIndex);
+						CHECK(island_index2 == island_index3);
+					}
+					else if (m3 == EMotionType::Dynamic || m3 == EMotionType::Kinematic)
+					{
+						// A kinematic body or a dynamic body that is touching a kinematic/static body should be in an island of its own
+						CHECK(island_index3 != MotionProperties::cInactiveIndex);
+						CHECK(island_index3 != island_index2);
+						CHECK(island_index3 != island_index1);
+					}
+					else
+					{
+						// Static bodies should not be in an island
+						CHECK(island_index3 == MotionProperties::cInactiveIndex);
+					}
+				}
+	}
+
+	// Tests applying body creation settings after the body has been created
+	TEST_CASE("TestApplyBodyCreationSettings")
+	{
+		PhysicsTestContext c;
+
+		LoggingContactListener contact_listener;
+		c.GetSystem()->SetContactListener(&contact_listener);
+
+		// Create box intersecting with the floor and take one step
+		BodyID floor_id = c.CreateFloor().GetID();
+		Body &box = c.CreateBox(RVec3(0, 0.99_r, 0), Quat::sIdentity(), EMotionType::Dynamic, EMotionQuality::Discrete, Layers::MOVING, Vec3::sOne(), EActivation::Activate);
+		BodyID box_id = box.GetID();
+		c.SimulateSingleStep();
+
+		// We should have a contact with the floor
+		CHECK(contact_listener.Contains(LoggingContactListener::EType::Add, floor_id, SubShapeID(), box_id, SubShapeID()));
+		contact_listener.Clear();
+
+		// Remove the body from the system
+		BodyInterface &bi = c.GetBodyInterface();
+		bi.DeactivateBody(box_id);
+		bi.RemoveBody(box_id);
+
+		// Contact removals are not processed until the next step
+		CHECK(contact_listener.GetEntryCount() == 0);
+
+		// Now change the body using ApplyBodyCreationSettings, use non default parameters for everything
+		BodyCreationSettings bcs(new SphereShape(1.0f), RVec3(1.0_r, 0.99_r, 0), Quat::sRotation(Vec3::sAxisX(), 0.1f), EMotionType::Kinematic, Layers::MOVING);
+		bcs.mObjectLayer = Layers::MOVING2;
+		bcs.mCollisionGroup = CollisionGroup(new GroupFilterTable(10), 1, 2);
+		bcs.mLinearVelocity = Vec3(-0.1f, -0.2f, -0.3f);
+		bcs.mAngularVelocity = Vec3(0.1f, 0.2f, 0.3f);
+		bcs.mUserData = 1234;
+		bcs.mAllowDynamicOrKinematic = true;
+		bcs.mIsSensor = true;
+		bcs.mCollideKinematicVsNonDynamic = true;
+		bcs.mUseManifoldReduction = false;
+		bcs.mApplyGyroscopicForce = true;
+		bcs.mMotionQuality = EMotionQuality::LinearCast;
+		bcs.mEnhancedInternalEdgeRemoval = true;
+		bcs.mAllowSleeping = false;
+		bcs.mFriction = 0.3f;
+		bcs.mRestitution = 0.4f;
+		bcs.mLinearDamping = 0.01f;
+		bcs.mAngularDamping = 0.02f;
+		bcs.mMaxLinearVelocity = 100.0f;
+		bcs.mMaxAngularVelocity = JPH_PI * 60.0f;
+		bcs.mGravityFactor = 0.5f;
+		bcs.mNumVelocityStepsOverride = 1;
+		bcs.mNumPositionStepsOverride = 3;
+		bcs.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+		bcs.mMassPropertiesOverride.mMass = 4.0f;
+		bcs.mMassPropertiesOverride.mInertia = Mat44::sScale(8.0f);
+		box.ApplyBodyCreationSettings(bcs, c.GetSystem()->GetBroadPhaseLayerInterface());
+
+		// Check that the settings have been applied
+		BodyCreationSettings bcs_check = box.GetBodyCreationSettings();
+		CHECK(bcs_check == bcs);
+
+		// Add the body back to the system
+		bi.AddBody(box_id, EActivation::Activate);
+
+		c.SimulateSingleStep();
+
+		// We should still have a contact with the floor (we didn't invalidate the contact, so the system doesn't know we changed shape)
+		CHECK(contact_listener.Contains(LoggingContactListener::EType::Persist, floor_id, SubShapeID(), box_id, SubShapeID()));
+		contact_listener.Clear();
+
+		// Remove and destroy the body
+		bi.DeactivateBody(box_id);
+		bi.RemoveBody(box_id);
+		bi.DestroyBody(box_id);
+
+		c.SimulateSingleStep();
+
+		// We should receive a contact removal event
+		CHECK(contact_listener.Contains(LoggingContactListener::EType::Remove, floor_id, SubShapeID(), box_id, SubShapeID()));
+		contact_listener.Clear();
+	}
+
+	// A body must turn no matter how small the rotation of a single step is
+	TEST_CASE("TestPhysicsSlowRotation")
+	{
+		PhysicsTestContext c;
+		c.ZeroGravity();
+
+		// Rotate by 5.0e-7 radians per step
+		const float cAnglePerStep = 5.0e-7f;
+		const float cSimulationTime = 10.0f;
+		const Vec3 cAngularVelocity(0, 0, cAnglePerStep / c.GetStepDeltaTime());
+
+		Body &body = c.CreateBox(RVec3::sZero(), Quat::sIdentity(), EMotionType::Dynamic, EMotionQuality::Discrete, Layers::MOVING, Vec3::sOne());
+		body.SetAllowSleeping(false);
+		body.GetMotionProperties()->SetAngularDamping(0.0f);
+		body.SetAngularVelocity(cAngularVelocity);
+
+		c.Simulate(cSimulationTime);
+
+		const Quat expected = c.PredictOrientation(Quat::sIdentity(), cAngularVelocity, Vec3::sZero(), cSimulationTime);
+		CHECK(expected.GetZ() > 1.0e-4f);
+		CHECK_APPROX_EQUAL(body.GetRotation().GetZ(), expected.GetZ(), 1.0e-7f);
 	}
 }

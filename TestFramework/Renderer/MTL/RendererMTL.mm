@@ -12,25 +12,35 @@
 #include <Renderer/MTL/PixelShaderMTL.h>
 #include <Renderer/MTL/TextureMTL.h>
 #include <Renderer/MTL/FatalErrorIfFailedMTL.h>
-#include <Window/ApplicationWindowMacOS.h>
+#include <Window/ApplicationWindowApple.h>
 #include <Utils/Log.h>
 #include <Utils/AssetStream.h>
 #include <Jolt/Core/Profiler.h>
+
+RendererMTL::RendererMTL()
+{
+	// Ensure ComputeSystem doesn't get destructed
+	ComputeSystem::SetEmbedded();
+}
 
 RendererMTL::~RendererMTL()
 {
 	[mCommandQueue release];
 	[mShadowRenderPass release];
 	[mShaderLibrary release];
+
+	ComputeSystemMTL::Shutdown();
 }
 
 void RendererMTL::Initialize(ApplicationWindow *inWindow)
 {
 	Renderer::Initialize(inWindow);
 
-	mView = static_cast<ApplicationWindowMacOS *>(inWindow)->GetMetalView();
+	mView = static_cast<ApplicationWindowApple *>(inWindow)->GetMetalView();
 
-	id<MTLDevice> device = GetDevice();
+	id<MTLDevice> device = mView.device;
+
+	ComputeSystemMTL::Initialize(device);
 
 	// Load the shader library containing all shaders for the test framework
 	NSError *error = nullptr;
@@ -161,9 +171,9 @@ Ref<PixelShader> RendererMTL::CreatePixelShader(const char *inName)
 	return new PixelShaderMTL(function);
 }
 
-unique_ptr<PipelineState> RendererMTL::CreatePipelineState(const VertexShader *inVertexShader, const PipelineState::EInputDescription *inInputDescription, uint inInputDescriptionCount, const PixelShader *inPixelShader, PipelineState::EDrawPass inDrawPass, PipelineState::EFillMode inFillMode, PipelineState::ETopology inTopology, PipelineState::EDepthTest inDepthTest, PipelineState::EBlendMode inBlendMode, PipelineState::ECullMode inCullMode)
+std::unique_ptr<PipelineState> RendererMTL::CreatePipelineState(const VertexShader *inVertexShader, const PipelineState::EInputDescription *inInputDescription, uint inInputDescriptionCount, const PixelShader *inPixelShader, PipelineState::EDrawPass inDrawPass, PipelineState::EFillMode inFillMode, PipelineState::ETopology inTopology, PipelineState::EDepthTest inDepthTest, PipelineState::EBlendMode inBlendMode, PipelineState::ECullMode inCullMode)
 {
-	return make_unique<PipelineStateMTL>(this, static_cast<const VertexShaderMTL *>(inVertexShader), inInputDescription, inInputDescriptionCount, static_cast<const PixelShaderMTL *>(inPixelShader), inDrawPass, inFillMode, inTopology, inDepthTest, inBlendMode, inCullMode);
+	return std::make_unique<PipelineStateMTL>(this, static_cast<const VertexShaderMTL *>(inVertexShader), inInputDescription, inInputDescriptionCount, static_cast<const PixelShaderMTL *>(inPixelShader), inDrawPass, inFillMode, inTopology, inDepthTest, inBlendMode, inCullMode);
 }
 
 RenderPrimitive *RendererMTL::CreateRenderPrimitive(PipelineState::ETopology inType)
@@ -176,9 +186,7 @@ RenderInstances *RendererMTL::CreateRenderInstances()
 	return new RenderInstancesMTL(this);
 }
 
-#ifndef JPH_ENABLE_VULKAN
 Renderer *Renderer::sCreate()
 {
 	return new RendererMTL;
 }
-#endif

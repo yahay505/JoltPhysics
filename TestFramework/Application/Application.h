@@ -67,6 +67,7 @@ protected:
 
 	/// Pause / unpause the simulation
 	void						Pause(bool inPaused)							{ mIsPaused = inPaused; }
+	bool						IsPaused() const								{ return mIsPaused; }
 
 	/// Programmatically single step the simulation
 	void						SingleStep()									{ mIsPaused = true; mSingleStep = true; }
@@ -108,7 +109,7 @@ private:
 	/// Draw the frame rate counter
 	void						DrawFPS(float inDeltaTime);
 
-	chrono::high_resolution_clock::time_point mLastUpdateTime;
+	std::chrono::high_resolution_clock::time_point mLastUpdateTime;
 	bool						mIsPaused = false;
 	bool						mSingleStep = false;
 	bool						mDebugRendererCleared = true;

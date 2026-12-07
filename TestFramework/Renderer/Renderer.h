@@ -12,21 +12,12 @@
 #include <Renderer/PixelShader.h>
 #include <Renderer/RenderPrimitive.h>
 #include <Renderer/RenderInstances.h>
+#include <Renderer/CameraState.h>
+#include <Jolt/Compute/ComputeSystem.h>
 #include <memory>
 
 // Forward declares
 class Texture;
-
-/// Camera setup
-struct CameraState
-{
-									CameraState() : mPos(RVec3::sZero()), mForward(0, 0, -1), mUp(0, 1, 0), mFOVY(DegreesToRadians(70.0f)) { }
-
-	RVec3							mPos;								///< Camera position
-	Vec3							mForward;							///< Camera forward vector
-	Vec3							mUp;								///< Camera up vector
-	float							mFOVY;								///< Field of view in radians in up direction
-};
 
 /// Responsible for rendering primitives to the screen
 class Renderer
@@ -37,6 +28,9 @@ public:
 
 	/// Initialize renderer
 	virtual void					Initialize(ApplicationWindow *inWindow);
+
+	/// Access to the compute interface
+	virtual ComputeSystem &			GetComputeSystem() = 0;
 
 	/// Start / end drawing a frame
 	virtual bool					BeginFrame(const CameraState &inCamera, float inWorldScale);
@@ -57,7 +51,7 @@ public:
 	virtual Ref<PixelShader>		CreatePixelShader(const char *inName) = 0;
 
 	/// Create pipeline state object that defines the complete state of how primitives should be rendered
-	virtual unique_ptr<PipelineState> CreatePipelineState(const VertexShader *inVertexShader, const PipelineState::EInputDescription *inInputDescription, uint inInputDescriptionCount, const PixelShader *inPixelShader, PipelineState::EDrawPass inDrawPass, PipelineState::EFillMode inFillMode, PipelineState::ETopology inTopology, PipelineState::EDepthTest inDepthTest, PipelineState::EBlendMode inBlendMode, PipelineState::ECullMode inCullMode) = 0;
+	virtual std::unique_ptr<PipelineState> CreatePipelineState(const VertexShader *inVertexShader, const PipelineState::EInputDescription *inInputDescription, uint inInputDescriptionCount, const PixelShader *inPixelShader, PipelineState::EDrawPass inDrawPass, PipelineState::EFillMode inFillMode, PipelineState::ETopology inTopology, PipelineState::EDepthTest inDepthTest, PipelineState::EBlendMode inBlendMode, PipelineState::ECullMode inCullMode) = 0;
 
 	/// Create a render primitive
 	virtual RenderPrimitive *		CreateRenderPrimitive(PipelineState::ETopology inType) = 0;
@@ -91,6 +85,14 @@ public:
 	/// Get the window we're rendering to
 	ApplicationWindow *				GetWindow() const					{ return mWindow; }
 
+	/// Scale factor for the UI. All 2D (ortho mode) rendering is done in UI coordinates, which are window pixels divided by this scale.
+	void							SetUIScale(float inScale)			{ JPH_ASSERT(inScale > 0.0f); mUIScale = inScale; }
+	float							GetUIScale() const					{ return mUIScale; }
+
+	/// Size of the window in UI coordinates
+	int								GetUIWidth() const					{ return int(float(mWindow->GetWindowWidth()) / mUIScale); }
+	int								GetUIHeight() const					{ return int(float(mWindow->GetWindowHeight()) / mUIScale); }
+
 	/// Callback when the window resizes and the back buffer needs to be adjusted
 	virtual void					OnWindowResize() = 0;
 
@@ -114,6 +116,7 @@ protected:
 
 	ApplicationWindow *				mWindow = nullptr;					///< The window we're rendering to
 	float							mPerspectiveYSign = 1.0f;			///< Sign for the Y coordinate in the projection matrix (1 for DX, -1 for Vulkan)
+	float							mUIScale = 1.0f;					///< Scale factor for the UI
 	bool							mInFrame = false;					///< If we're within a BeginFrame() / EndFrame() pair
 	CameraState						mCameraState;
 	RVec3							mBaseOffset { RVec3::sZero() };		///< Offset to subtract from the camera position to deal with large worlds

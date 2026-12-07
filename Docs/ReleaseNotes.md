@@ -2,13 +2,146 @@
 
 For breaking API changes see [this document](https://github.com/jrouwe/JoltPhysics/blob/master/Docs/APIChanges.md).
 
+## Unreleased changes
+
+### New functionality
+
+* The Samples application now runs in a web browser using WebGPU. See [Build/README.md](Build/README.md) for build instructions.
+* Added a WebGPU implementation of `ComputeSystem` (`CreateComputeSystemWGPU`, enabled through the `JPH_USE_WGPU` CMake option when compiling with emscripten). Needs the Vulkan SDK to work. The application needs to be linked with `-sJSPI` or `-sASYNCIFY` because the `ComputeQueue` interface is blocking.
+* Added the `JPH_USE_WASM_THREADS` CMake option to compile the WASM build with multithreading support.
+* Added support for PowerPC VSX, the SIMD extension for PowerPC. It is used automatically on 64-bit PowerPC Little Endian.
+
+### Bug fixes
+
+* Floating point exceptions are now disabled while executing compute shaders on the CPU. GPUs don't raise FP exceptions and MSVC can vectorize the emulated shader code using SIMD lanes with uninitialized data, causing spurious FP exceptions (e.g. an overflow in `HairGridNormalize`).
+* `JobSystemThreadPool` could run out of jobs ("No jobs available!" assert) when its worker threads didn't get scheduled, e.g. when there were more worker threads than CPU cores available to the process. The assert is a trace now and the underlying issue has been fixed.
+* `ConvexHullShape::GetTrianglesNext` would not split faces into multiple batches when the number of triangles in a single face was bigger than `inMaxTrianglesRequested`. In this case it would return 0 which made the calling code think that all triangles were collected when they were not.
+* `DVec3::ToVec3RoundUp/Down` could round in the wrong direction on SSE4.1, AVX and NEON when the CPU was set to flush denormals to zero. `FPFlushDenormals` now also sets the denormals-are-zero flag on x86 so that it treats denormal inputs the same as on ARM.
+* `HeightFieldShape::GetTrianglesNext` could return the same triangles multiple times when the output buffer was full in the middle of a block.
+* A body that rotated 1.0e-6 radians or less per step kept its angular velocity but never rotated, e.g. at 600 Hz every angular velocity below 6e-4 rad/s was lost. Lowered the cut off to 1.0e-15 radians.
+* `HeightFieldShape::Clone` of a height field without any collision returned a shape that had uninitialized buffers and could report collision.
+* `HeightFieldShapeSettings::CalculateBitsPerSampleForError` read out of bounds when `mSampleCount` was not a multiple of `mBlockSize`.
+* A flat `HeightFieldShape` with a number of blocks per side that is not a power of 2 could return collisions and triangles beyond its far edges (and read out of bounds) because the inside-out height range of the padding blocks became valid after dequantization.
+* On MinGW, `SharedMutex::try_lock` / `try_lock_shared` could trigger a libstdc++ assert (`__ret == 0`) in debug builds when multiple threads used a mutex for the first time simultaneously. The mutex is now initialized in its constructor. See [bug report](https://sourceforge.net/p/mingw-w64/bugs/1044/).
+* `MotionProperties::SetMassProperties` replaced small but valid inertia tensors (all principal moments below about 1e-6 kg m^2) with the inertia of a sphere of radius 1 m. The degenerate inertia check is now relative to the mass of the body.
+* `EmptyShape` did not save its center of mass in `SaveBinaryState`, so it was lost when restoring the shape.
+* `TriangleShape` with a convex radius counted the convex radius twice in `ESupportMode::IncludeConvexRadius` and `ESupportMode::Default` mode, and ignored it in `ESupportMode::ExcludeConvexRadius` mode. This e.g. caused triangle vs plane collisions to report collisions too early with too large a penetration depth. The convex radius is now also scaled.
+* `RotatedTranslatedShape::CollideSoftBodyVertices` did not transform the scale before passing it to the inner shape, resulting in incorrect soft body collision when the shape was rotated and non-uniformly scaled.
+* `CapsuleShape::GetSupportingFace` returned the side of the cylinder for every direction when the cylinder was shorter than `cCapsuleProjectionSlop` (2 cm). When such a capsule was resting on one of its ends, its contact points could be up to its radius away from its deepest point, so it could sink into the floor. The supporting face of a capsule now goes through the support points of the two spheres (like `TaperedCapsuleShape`) instead of lying on the side of the cylinder.
+* `Vec3::ReinterpretAsInt`, `Vec4::ReinterpretAsInt` and `UVec4::ReinterpretAsFloat` violated the strict aliasing rule on platforms that don't use SSE or NEON (e.g. PowerPC, LoongArch and RISC-V). When compiled with GCC 16 and link time optimizations this caused the simulation to produce incorrect results (the `PhysicsDeterminismTests` failed and could hang on PowerPC 64-bit Little Endian).
+* `TaperedCapsuleShape::GetVolume` returned the volume of the bounding box of the shape. It now returns the exact volume.
+* Created workaround for GCC 16 bug that caused corrupted values for `Vec3::sUnitSphere` and `GetTrianglesContextVertexList::sCreateUnitSphereHelper`, see #2258.
+* `CapsuleShape`, `TaperedCapsuleShape` and `TaperedCylinderShape` lost their density and user data settings when the shapes reduced to a simpler shape (e.g. `CapsuleShape` to `SphereShape` because the height is zero).
+
+## v5.7.0
+
+### New functionality
+
+* The Samples application now runs on iOS and Android. See [Build/README.md](Build/README.md) for more information about the controls.
+* Added support for 64-bit `ObjectLayer`. This e.g. allows for more groups in case you're using `ObjectLayerPairFilterMask`.
+* Added `ModifyShapes` overload to `MutableCompoundShape`. Adds the ability to change position, rotation and shape at the same time.
+* `EstimateCollisionResponse` now takes surface velocities into account.
+
+### Bug fixes
+
+#### Compiler
+
+* MSVC Build Tools 14.52 in combination with `/fp:fast` introduced some extra optimizations that were incompatible with Jolt. This caused failures in `Quat` multiplications and `FlipSign`. This completely broke the simulation.
+* MinGW32 defines `__STDCPP_DEFAULT_NEW_ALIGNMENT__` as 16 but its allocations are actually 8 byte aligned. This caused unaligned read access violations in `TriangleSplitterBinning::mBins`.
+
+#### Simulation
+
+* Avoiding overflow to INF if inverse effective mass is denormal. When restricting the rotation of an object using `EAllowedDOFs`, a tiny rotation in a restricted axis can cause the effective mass of the angular friction component to overflow to INF and cause a FP exception.
+* Clamping warm start impulse ratio to avoid the simulation from exploding when updating the physics system with wildly different delta times. Note that this is not a perfect solution, so it is still recommended to step physics at a fixed time step.
+* Fix out of bounds read for a body activated during the continous collision detection step.
+* `VehicleEngineSettings::mInertia` and `mAngularDamping` were not serialized in an `ObjectStream` or from `SaveBinaryState`/`RestoreBinaryState`.
+* Fixed an issue where a body with motion quality `LinearCast` could pass through another body if its center of mass was offset.
+* Fixed an issue where `GearConstraint` would apply the wrong torque to body 2.
+* `CharacterVirtual::WalkStairs` and `CharacterVirtual::StickToFloor` could trigger an assert when stepping onto another virtual character.
+
+#### Collision Detection
+
+* If `GJKClosestPoint::CastShape` failed to converge, it was accidentally using the rejected support point to calculate the contact point. In some cases this could lead to returning the wrong contact point.
+* When colliding with very long and thin triangles, GJK could fail to find the closest point to the triangle because it used a fixed epsilon to determine if the triangle was too thin. Changed this epsilon so that it is dependent on the length of the edges of the triangle so that we fall back to closest point to edge in those cases.
+* Handling of convex/sphere collision/cast checks against degenerate triangles. A `MeshShape` attached to a `Body` with a certain transform could result in an almost degenerate triangle becoming degenerate. The code now handles this.
+* `HeightFieldShape::SetHeights` corrupted the bounding volume tree when the number of blocks was not a power of 2. This resulted in collision queries possibly failing to report the correct collision.
+* Fixed `HeightFieldShape::SetHeights` not updating the last range block of a level with an odd number of blocks. This resulted in collision queries possibly failing to report the correct collision.
+* `ConvexHullShape::GetSupportingFace` could return a face that did not contain the deepest vertex, resulting in objects being able to penetrate more than they should.
+
+#### Hair
+
+* Fixed jitter in hair simulation on macOS/iOS. The shader compiler shuffled two instructions that it shouldn't have.
+* `ComputeSystemVK` now falls back to non-cached host memory on GPUs that don't have memory that is both host coherent and host cached (e.g. Mali).
+* `ComputeSystemVK` no longer requires the `VK_EXT_debug_utils` instance extension to be present.
+
+#### Multi Threading
+
+* Changed the queue in `JobSystemThreadPool` so that a worker thread that doesn't wake up cannot prevent new jobs from being added to the queue.
+* Fixed macOS thread performance checker warnings. Note that this requires suppressing 1 warning on the application side. See [Build/README.md](Build/README.md).
+* `Semaphore::Acquire` ignored `sem_wait`'s `EINTR`. `JobSystemWithBarrier` could finish a wait early on Linux.
+* Fixed a race condition in `JobSystemWithBarrier` where a job that was added to a barrier could finish before the barrier counted it. When this happened, `WaitForJobs` could return too early resulting in memory corruption and a hang.
+* Suppressing clang thread safety analysis warnings which appeared under XCode 27.
+
+### Removed functionality
+
+* Removed `PhysicsSettings::mDeterministicSimulation`. Turning this off has negative impact on stacking. The simulation is now always deterministic.
+* Removed support for using `std::vector` instead of `JPH::Array` (define `JPH_USE_STD_VECTOR`). This is a pretty obscure build option and not worth the continous testing needed to support it.
+
+## v5.6.0
+
+### New functionality
+
+* Added interface to run compute shaders on the GPU with implementations for DX12, Vulkan and Metal. These interfaces can be disabled by setting `JPH_USE_DX12`, `JPH_USE_VK`, `JPH_USE_MTL` and `JPH_USE_CPU_COMPUTE` to `OFF`. To build on macOS, you'll need to have dxc and spirv-cross installed. The easiest way to install them is by installing the Vulkan SDK.
+* Added a strand based hair simulation running on GPU
+	* System is based on Cosserad rods.
+	* Can use long range attachment constraints to limit the stretch of hairs.
+	* Supports simulation (guide) and render (follow) hairs.
+	* Hair vs hair collision is handled by accumulating the average velocity in a grid and using those velocities to drive hairs.
+	* Supports collision with the environment, although it only supports ConvexHull and CompoundShapes at the moment.
+	* The roots of the hairs can be skinned to the scalp mesh.
+	* Note that this is still work in progress, some things that still need to be done are listed in Hair.h.
+* Implemented a new friction model. This friction model is cheaper to execute (15 % faster, 40% less memory for Pyramid test) and doesn't favor the first contact manifold point. Instead of applying friction at every contact point, we now calculate the average contact point and apply friction there. Friction consists of 2 linear constraints and 1 angular constraint. The linear constraints use the `friction_coefficient * sum(contact_impulse)` to determine the max linear friction impulse, the angular constraint uses `friction_coefficient * sum(distance_friction_point_to_contact_point * contact_impulse)` to determine the max angular friction impulse.
+* Increased maximum value of `HeightFieldShape::mBitsPerSample` to 16 to be able to create height fields that more closely match the uncompressed height values.
+* Made tolerance that's used in the internal edge removal algorithm configurable in `CollideShapeSettings::mInternalEdgeRemovalVertexToleranceSq` and `PhysicsSettings::mInternalEdgeRemovalVertexToleranceSq`.
+* Added support for RISC-V RVV, the SIMD extension for RISC-V.
+* Added `JPH_BUILD_SHARED_LIBS` cmake variable to determine whether to build static or shared libraries (it defaults to `BUILD_SHARED_LIBS`). This allows embedding Jolt as a static library within a shared library.
+* Simulation stats: Added tracking of collision steps. This way we can know by how many steps we need to divide the numbers to get averages per step.
+* Added support for glTF `KHR_physics_rigid_bodies` constraint motors. This adds `ESpringMode::MassNormalizedStiffnessAndDamping` to be able to specify the spring parameters mass-normalized / in acceleration-mode. It also adds `EMotorState::PositionAndVelocity` which creates a force proportional to `stiffness * (position_target - position_current) + damping * (velocity_target - velocity_current)`.
+* Added `Ragdoll::DriveToPoseUsingMotors` variant that drives to a pose using both position and velocity.
+* Added `Body::ApplyBodyCreationSettings` and `Body::ApplySoftBodyCreationSettings` to be able to update a body with creation settings after creation.
+* Added `ShapeCastSettings::mExtraConvexRadius` which inflates the query shape by an extra convex radius.
+* Up to 40% performance improvement (scene dependent) and up to 70% memory reduction (scene dependent).
+
+### Bug Fixes
+
+* Made it possible to make a class outside the `JPH` namespace serializable.
+* `VehicleConstraint`s are automatically disabled when the vehicle body is not in the `PhysicsSystem`.
+* Fixed an issue where a character could get stuck. If the character was teleported inside an area surrounded by slopes that are steeper than `mMaxSlopeAngle`, the code to stop the constraint solver from ping ponging between two planes didn't work properly.
+* Fixed an issue where collide/cast shape against a triangle that was scaled inside out would return a hit result with `mShape2Face` in incorrect winding order. This caused an incorrect normal in the enhanced internal edge removal algorithm. This in turn resulted in objects not settling properly on dense triangle grids.
+* When using `Body::AddForce` to apply gravity, bodies could gain extra energy during elastic collisions. We now cancel added forces in the direction of the contact normal if the body starts in collision to negate this energy gain.
+* Made `MoveKinematic` more accurate when rotating a body by a very small angle.
+* Kinematic bodies were assigned to the same island as bodies that were constrained to / in contact with them. This led to larger simulation islands and impacted performance.
+* Fixed contact callbacks for body with motion quality `LinearCast` vs a soft body. Previously, the contacts would be reported accidentally through the regular `ContactListener`. Now they're properly reported through the `SoftBodyContactListener`.
+* Fixed `CharacterVirtual::GetFirstContactForSweep` crashing if the body that it hit was removed from another thread between `CastShape` and `GetTransformedShape`.
+* Fixed `CharacterVirtual` speeding up beyond requested speed when sliding along a wall that was low enough to trigger stair walking yet high enough to not step up completely.
+* Fixed `CharacterVirtual` sometimes not fully taking character padding into account when moving through the environment.
+* Fixed an issue that broke cross platform determinism between ARM64 and x64 builds when compiling with double precision.
+* Fixed some warnings when compiling with clang using C++26.
+* Fixed unit test failures + floating point exceptions in Samples when using MSVC 18.6.0.
+
+### Deprecated
+
+* Support for Universal Windows Platform (not properly supported on VS2026 anymore).
+* Support for Windows ARM32 (not properly supported on VS2026 anymore).
+* Support for compilers older than Visual Studio 2022, Clang 16 or GCC 12.
+
 ## v5.5.0
 
 ### New functionality
 
 * Added new define `JPH_TRACK_SIMULATION_STATS` which tracks simulation statistics on a per body basis. This can be used to figure out bodies are the most expensive to simulate.
 * Added `RagdollSettings::CalculateConstraintPriorities` which calculates constraint priorities that boost the priority of joints towards the root of the ragdoll.
-* BoxShape, CylinderShape and TaperedCylinderShape will now automatically reduce the convex radius if the specified value is too big for the shape (instead of erroring out).
+* `BoxShape`, `CylinderShape` and `TaperedCylinderShape` will now automatically reduce the convex radius if the specified value is too big for the shape (instead of erroring out).
 * Added ability to configure the thickness of triangles when colliding with soft bodies through `CollideSoftBodyVerticesVsTriangles::sTriangleThickness`.
 * Added `JPH_DEFAULT_ALLOCATE_ALIGNMENT` which allows defining the default `Allocate` alignment if your allocator's alignment is different from the alignment as defined by `__STDCPP_DEFAULT_NEW_ALIGNMENT__`.
 
@@ -20,7 +153,7 @@ For breaking API changes see [this document](https://github.com/jrouwe/JoltPhysi
 * Fixed compilation error when using Jolt in conjunction with the `_CRTDBG_MAP_ALLOC` define on Windows.
 * Fixed cast shape possibly not returning a hit when a shape cast starts touching (but not intersecting) another shape and requesting the deepest hit.
 * Fixed division by zero when doing a really long (6 KM) sphere cast against a triangle. In this case the floating point accuracy became low enough so that the distance between the sphere center and the triangle (which should be 'radius') became zero instead.
-* Fixed memory leak when providing invalid parameters to TaperedCylinderShapeSettings and creating the shape.
+* Fixed memory leak when providing invalid parameters to `TaperedCylinderShapeSettings` and creating the shape.
 * Fixed collision between soft body and `TriangleShape`/`MeshShape`/`HeightFieldShape`. This would not find the closest collision point in case the shape was scaled. It would also make the triangles much thicker than intended causing collisions with back facing triangles that were very far away.
 
 ## v5.4.0
@@ -45,7 +178,7 @@ For breaking API changes see [this document](https://github.com/jrouwe/JoltPhysi
 * `QuadTree` will now fall back to the heap when running out of stack space during collision queries. Previously this would trigger an assert and some collisions would not be detected.
 * Fixed `BodyInterface::MoveKinematic`, `SetLinearVelocity`, `SetAngularVelocity`, `SetLinearAndAngularVelocity`, `AddLinearVelocity`, `AddLinearAndAngularVelocity`, `SetPositionRotationAndVelocity` and `SetMotionType` when body not added to the physics system yet.
 * Fixed UBSAN false positive error that detected a dirty trick in `SimShapeFilter`.
-* WheelSettingsTV and WheelSettingsWV were not serializing their base class members.
+* `WheelSettingsTV` and `WheelSettingsWV` were not serializing their base class members.
 * The remap tables in `SoftBodySharedSettings::OptimizationResults` mapped from new to old index instead of from old to new as was documented. The maps now behave as documented.
 * Fixed an issue where soft body bend constraints could be created with identical vertices. This led to an assert triggering.
 * Fixed infinite recursion when colliding a `TriangleShape` vs a `TriangleShape`.

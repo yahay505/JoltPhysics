@@ -4,6 +4,30 @@ This document lists all breaking API changes by date and by release tag. Note th
 
 Changes that make some state saved through SaveBinaryState from a prior version of the library unreadable by the new version is marked as *SBS*. See [Saving Shapes](https://jrouwe.github.io/JoltPhysics/#saving-shapes) for further information.
 
+## Changes between v5.7.0 and latest
+
+* 20261130 - *SBS* - `EmptyShape` now saves its center of mass in `SaveBinaryState`. This changes the binary serialization format. (f24fbf6acd1be48a835c477e7ea336f72dc6f79e)
+
+## Changes between v5.6.0 and v5.7.0
+
+* 20261107 - *SBS* - `ConvexHullShape` now tracks vertex to face links. This changes the binary serialization format. (2238d2a95b7159beffbdb176f2f2fbd5089c515d)
+* 20261025 - `TaperedCapsuleSettings` can now construct a `CapsuleShape` if the radii are equal. (8afbeaf4dde8e90f528a0557b7bb870dd3ccc122)
+* 20261024 - Added `JobSystem::CreateJobs` that starts a batch of jobs rather than 1 job. This virtual needs to be implemented if you have a custom `JobSystem` implementation. (6c38e33de1d9d5275ed63e08a30ef8a73abb7168)
+* 20261022 - *SBS* - `VehicleEngineSettings::mInertia` and `mAngularDamping` were not serialized by `SaveBinaryState`, this changes the serialization format. (33c944b0388a6744f54f96e0d160bd24c3510048)
+* 20261018 - `EstimateCollisionResponse` now takes surface velocities into account. This changes the function signature to accept a `ContactSettings` parameter. (dc9b1e8eb64aaf7c06dfadac310f781f7c7a5871)
+* 20260928 - `EstimateCollisionResponse` now returns friction as a single vector instead of as 2 vector directions + 2 magnitude floats. (29f381b183ed4aa0357d55afd617bf23d1bb215f)
+* 20260919 - Removed `JPH_NO_DEBUG` and its dependency on `NDEBUG`, define `JPH_DEBUG` instead in the debug build. CMake files have been updated, so this is only relevant if you compile with your own build system. (6f2ed8c679eb8878d6cff4cb4c210a63d9e20028)
+* 20260905 - Removed support for using `std::vector` instead of `JPH::Array` (define `JPH_USE_STD_VECTOR`). This is a pretty obscure build option and not worth the continuous testing needed to support it. (d52033ace5a33341985634d7bec5f7b1c4dec3ad)
+* 20260728 - Removed `PhysicsSettings::mDeterministicSimulation`. Turning this off has negative impact on stacking. The simulation is now always deterministic. (a5d1034b0760ba68f58fd80872635272e544b898)
+
+## Changes between v5.5.0 and v5.6.0
+
+* 20260531 - Changed the friction model. The simulation changed slightly because of this (obviously the effects accumulate over time). `EstimateCollisionResponse` now returns 2 linear and 1 angular friction impulse instead of per contact point friction impulse. (0f58921ed9b42f3296d37163d7e1b69903175741)
+* 20260506 - Renamed `CharacterVirtual::Contact` to `CharacterContact` and `CharacterVirtual::ContactKey` to `CharacterContactKey`. `CharacterContactListener` will now receive a full `CharacterContact` instead of just a few parameters. Beware that the old `inContactNormal` parameter needs to be replaced with `-inContact.mContactNormal`. (94bfc55c0ae9abb80f80897c6be08aa1415288cb)
+* 20260410 - Fixed contact callbacks for body with motion quality LinearCast vs a soft body. Previously, the contacts would be reported accidentally through the regular ContactListener. Now they're properly reported through the SoftBodyContactListener. (63765d19bae439ea4a9f93d186d6f1d94029229b)
+* 20260307 - *SBS* - Added support for HeightFieldShapeSettings::mBitsPerSample > 8 which adds 1 byte to the binary serialization format and renders it incompatible with previous saved data. (449b645b71a7a47aa0d7bdcb5f9c197f1ddff5b0)
+* 20253012 - Added interface to run compute shaders on the GPU with implementations for DX12, Vulkan and Metal. These interfaces can be disabled by setting JPH_USE_DX12, JPH_USE_VK and JPH_USE_MTL to OFF. To build on macOS, you'll need to have dxc and spirv-cross installed. The easiest way to install them is by installing the Vulkan SDK. (5ac132df689fbf88da618181b0f1f73fca8bb1b4)
+
 ## Changes between v5.4.0 and v5.5.0
 
 * 20251206 - Renamed `JPH_CPU_ADDRESS_BITS` to `JPH_CPU_ARCH_BITS` because the size of a pointer can be different from the number of bits used by the architecture. (db654de2a6098fd1ad78cb9a3e70f6a8a61c00b5)
